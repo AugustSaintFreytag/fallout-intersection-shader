@@ -3,6 +3,7 @@
 #include "Bethesda/BSShaderProperty.hpp"
 #include "Gamebryo/NiGeometry.hpp"
 
+#include <bit>
 #include <unordered_map>
 #include <vector>
 
@@ -152,6 +153,13 @@ namespace PassLog {
 			apDevice->GetRenderState(kStates[i], &uiValue);
 			uiLength += sprintf_s(cStates + uiLength, sizeof(cStates) - uiLength, " %s=%u", STATE_NAMES[i], uiValue);
 		}
+
+		// Depth bias values are floats stored in the state bits.
+		DWORD uiBias = 0;
+		DWORD uiSlopeBias = 0;
+		apDevice->GetRenderState(D3DRS_DEPTHBIAS, &uiBias);
+		apDevice->GetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, &uiSlopeBias);
+		uiLength += sprintf_s(cStates + uiLength, sizeof(cStates) - uiLength, " bias=%g slope=%g", std::bit_cast<float>(uiBias), std::bit_cast<float>(uiSlopeBias));
 
 		// Textures
 
