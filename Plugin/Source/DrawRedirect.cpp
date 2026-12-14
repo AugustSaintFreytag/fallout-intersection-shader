@@ -3,6 +3,7 @@
 #include "Dependencies.hpp"
 #include "PassLog.hpp"
 #include "StencilTags.hpp"
+#include "TopperPasses.hpp"
 
 #include "Gamebryo/NiD3DVertexShader.hpp"
 #include "Gamebryo/NiDX9Renderer.hpp"
@@ -13,7 +14,9 @@
 // Changes the indexed draws of replayed landscape passes on the device: the pixel shader, and for the overlay the mesh.
 // Outside the replays, it keeps draws without depth writes from changing the stencil tags (`StencilTags::KeepsTags`).
 // In the feature replay of toppers, it draws each object mesh with the topper feature shader (`DrawWithFeatureShader`).
-// While a deferred topper pass is set up in the opaque stage, it skips the draws of the pass.
+// While a deferred topper pass is set up in the opaque stage, it skips the draws of the pass and has
+// `TopperPasses` capture the draw state. In the topper replay, `TopperPasses` sets the recorded draw state before
+// each draw.
 //
 // The overlay shades every tagged pixel with the landscape block its ground point lies in, using that block's
 // textures and constants. The replayed pass of the block binds all of them. Its mesh and pixel shader do not fit.
@@ -233,11 +236,16 @@ namespace DrawRedirect {
 	// Draws according to the mode: unchanged, with the pixel shader of the current pass, or as the full-screen triangle
 	// in place of the first indexed draw of a pass. Full-screen mode skips the other draws of the pass.
 	static HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveHook(IDirect3DDevice9* apDevice, D3DPRIMITIVETYPE aeType, INT aiBaseVertexIndex, UINT auiMinVertexIndex, UINT auiNumVertices, UINT auiStartIndex, UINT auiPrimitiveCount) {
+		if (eMode != MODE_SKIP) {
+			TopperPasses::OnReplayDraw(apDevice);
+		}
+
 		if (PassLog::IsCapturing()) {
 			PassLog::OnDraw(apDevice);
 		}
 
 		if (eMode == MODE_SKIP) {
+			TopperPasses::OnSkippedDraw(apDevice);
 			uiSkipped++;
 			return D3D_OK;
 		}

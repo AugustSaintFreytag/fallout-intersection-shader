@@ -6,6 +6,7 @@
 #include "RenderStates.hpp"
 #include "StencilTags.hpp"
 #include "Settings.hpp"
+#include "ShaderConstants.hpp"
 #include "TerrainPasses.hpp"
 #include "TopperBlend.hpp"
 
@@ -37,9 +38,16 @@
 //
 // The pass draw function sets the blend and depth states of a pass in the opaque stage, but not in the replay.
 // Multi-pass lighting then drew its multiplying and additive passes with the states of the pass before them.
-// Not verified: which game check skips the setup in the replay. The recorder runs each deferred pass in the opaque
-// stage with its draws skipped and keeps the states the pass draws with. The replay sets them again before each pass.
-// Later passes of the opaque stage inherit the same states as without deferral.
+// Some textures and shader constants of a pass are also only set in the opaque stage, e.g. the parallax height map,
+// the light colours, and the gloss power. Not verified: which game check skips the setup in the replay. The recorder
+// runs each deferred pass in the opaque stage with its draws skipped. The recorder keeps the states, textures, and
+// shader constants the pass draws with. The recorder reads them at the skipped draw. The recorder reads the render
+// states from the device. The pass setup sets some states past the render state cache, e.g. the disabled depth
+// writes of decal passes. The replay binds the textures through the cache before each pass. The replay sets the
+// states before each pass and again at each draw, after the game's own setup. A technique start in the replay can
+// turn depth writes back on. The replay writes the shader constants at each draw too. States locked by
+// `ForcedRenderStates` keep their forced values. Later passes of the opaque stage inherit the same states as without
+// deferral.
 // Afterwards the replay ends the shader technique of the last pass like `RenderBatches` does, and restores the states
 // it set to their values from before the replay.
 //
@@ -70,6 +78,9 @@ namespace TopperPasses {
 	static constexpr uint32_t END_TECHNIQUE = 0xB988E0;
 
 	// A topper pass draw recorded for the replay, with the render states it started with.
+	//
+	// The textures are the ones bound when the game set up the pass in the opaque stage. The textures stay alive
+	// until the replay in the same frame.
 	struct RecordedPass {
 		void* pRenderPass;
 		uint32_t uiPassType;
@@ -81,10 +92,15 @@ namespace TopperPasses {
 		uint32_t uiZFunc;
 		uint32_t uiInherited[ARRAYSIZE(kInheritedStates)];
 		uint32_t uiLocked[ARRAYSIZE(kLockedStates)];
+		IDirect3DBaseTexture9* pTextures[TEXTURE_STAGE_COUNT];
+		ShaderConstants::Snapshot kConstants;
 	};
 
 	static bool bEnabled = false;
 	static std::vector<RecordedPass> kRecordedPasses;
+	static std::vector<float> kConstantPool; // Shader constants of all recorded passes
+	static RecordedPass* pCapturingPass = nullptr; // Pass in `Defer` whose draw state is not captured yet
+	static const RecordedPass* pReplayingPass = nullptr; // Pass the replay draws now
 	static double dResolveMilliseconds = 0.0; // CPU time in `ResolveSceneDepth` since the last `ConsumeResolveMilliseconds`
 
 	// Resolves the scene depth through Depth Resolve and adds the CPU time of the call to the profile.
@@ -102,6 +118,7 @@ namespace TopperPasses {
 	void Initialize() {
 		bEnabled = Settings::bDeferToppers && Dependencies::CanResolveSceneDepth();
 		kRecordedPasses.reserve(256);
+		kConstantPool.reserve(256 * 256);
 
 		if (!Settings::bDeferToppers) {
 			_MESSAGE("Toppers are drawn in the opaque stage: bDeferToppers is off");
@@ -111,11 +128,48 @@ namespace TopperPasses {
 		}
 	}
 
-	// Sets `D3DRS_ZFUNC` on the device and in the render state cache.
+	// Sets a render state on the device and in the render state cache. Skips a state that is locked, e.g. by
+	// `ForcedRenderStates`.
 	// LOD Flicker Fix remaps every value set through `NiDX9RenderState`. The recorded values are remapped already.
-	static void SetZFunc(NiDX9RenderState* apRenderState, IDirect3DDevice9* apDevice, uint32_t auiValue) {
-		apDevice->SetRenderState(D3DRS_ZFUNC, auiValue);
-		apRenderState->m_akRenderStateSettings[D3DRS_ZFUNC].m_uiCurrValue = auiValue;
+	static void SetDeviceState(NiDX9RenderState* apRenderState, IDirect3DDevice9* apDevice, D3DRENDERSTATETYPE aeState, uint32_t auiValue) {
+		if (apRenderState->m_bSavedStates[aeState]) {
+			return;
+		}
+
+		apDevice->SetRenderState(aeState, auiValue);
+		apRenderState->m_akRenderStateSettings[aeState].m_uiCurrValue = auiValue;
+	}
+
+	// Sets the recorded depth function and inherited states of a given pass on the device and in the cache.
+	static void ApplyRecordedStates(NiDX9RenderState* apRenderState, IDirect3DDevice9* apDevice, const RecordedPass& arPass) {
+		for (uint32_t i = 0; i < ARRAYSIZE(kInheritedStates); i++) {
+			SetDeviceState(apRenderState, apDevice, kInheritedStates[i], arPass.uiInherited[i]);
+		}
+
+		SetDeviceState(apRenderState, apDevice, D3DRS_ZFUNC, arPass.uiZFunc);
+	}
+
+	// Copies the depth function, inherited states, textures, and shader constants the device holds now into a given
+	// recorded pass.
+	//
+	// The render states come from the device. The pass setup sets some states past the render state cache, e.g. the
+	// disabled depth writes of decal passes.
+	static void CaptureDrawState(RecordedPass& arPass, IDirect3DDevice9* apDevice) {
+		const NiDX9RenderState* pRenderState = NiDX9Renderer::GetSingleton()->m_pkRenderState;
+		DWORD uiValue = 0;
+		apDevice->GetRenderState(D3DRS_ZFUNC, &uiValue);
+		arPass.uiZFunc = uiValue;
+
+		for (uint32_t i = 0; i < ARRAYSIZE(kInheritedStates); i++) {
+			apDevice->GetRenderState(kInheritedStates[i], &uiValue);
+			arPass.uiInherited[i] = uiValue;
+		}
+
+		for (uint32_t i = 0; i < TEXTURE_STAGE_COUNT; i++) {
+			arPass.pTextures[i] = pRenderState->m_apkTextureStageTextures[i];
+		}
+
+		arPass.kConstants = ShaderConstants::Record(apDevice, kConstantPool);
 	}
 
 	// Records a topper pass for the replay instead of drawing it. Returns false if it has to be drawn now.
@@ -125,14 +179,17 @@ namespace TopperPasses {
 		}
 
 		const NiDX9RenderState* pRenderState = NiDX9Renderer::GetSingleton()->m_pkRenderState;
+		IDirect3DDevice9* pDevice = NiDX9Renderer::GetSingleton()->GetD3DDevice();
 		RecordedPass kPass = { apRenderPass, auiPassType, auiArg2, auiArg3, auiArg4, BSShaderManager::GetCurrentRenderTarget(), auiTags };
 
 		for (uint32_t i = 0; i < ARRAYSIZE(kLockedStates); i++) {
 			kPass.uiLocked[i] = pRenderState->m_akRenderStateSettings[kLockedStates[i]].m_uiCurrValue;
 		}
 
-		// The game sets up the pass and leaves its states in place after the draw.
+		// The game sets up the pass, and `OnSkippedDraw` captures the setup at the skipped draw.
 		// Without the draw redirect, the draws would go through. The pass then keeps the states it starts with.
+		pCapturingPass = &kPass;
+
 		if (DrawRedirect::IsReady()) {
 			PassLog::BeginPass(apRenderPass, auiPassType, PassLog::STAGE_OPAQUE);
 			DrawRedirect::SetMode(DrawRedirect::MODE_SKIP);
@@ -144,14 +201,38 @@ namespace TopperPasses {
 			PassLog::EndPass();
 		}
 
-		kPass.uiZFunc = pRenderState->m_akRenderStateSettings[D3DRS_ZFUNC].m_uiCurrValue;
-
-		for (uint32_t i = 0; i < ARRAYSIZE(kInheritedStates); i++) {
-			kPass.uiInherited[i] = pRenderState->m_akRenderStateSettings[kInheritedStates[i]].m_uiCurrValue;
+		// A pass without draws keeps the states left after its setup.
+		if (pCapturingPass) {
+			CaptureDrawState(*pCapturingPass, pDevice);
+			pCapturingPass = nullptr;
 		}
 
 		kRecordedPasses.push_back(kPass);
 		return true;
+	}
+
+	// Captures the draw state of the pass that `Defer` records. Call at each skipped draw.
+	// Only the first draw of a pass is captured. Every topper pass has a single draw.
+	void OnSkippedDraw(IDirect3DDevice9* apDevice) {
+		if (!pCapturingPass) {
+			return;
+		}
+
+		CaptureDrawState(*pCapturingPass, apDevice);
+		pCapturingPass = nullptr;
+	}
+
+	// Sets the recorded draw state of the replayed pass again. Call at each draw outside skip mode.
+	// The game's setup of the pass in the replay can change render states and constants after the replay set them,
+	// e.g. a technique start turns depth writes back on. Recorded constants only apply to draws with the recorded
+	// shaders.
+	void OnReplayDraw(IDirect3DDevice9* apDevice) {
+		if (!pReplayingPass) {
+			return;
+		}
+
+		ApplyRecordedStates(NiDX9Renderer::GetSingleton()->m_pkRenderState, apDevice, *pReplayingPass);
+		ShaderConstants::Apply(apDevice, pReplayingPass->kConstants, kConstantPool);
 	}
 
 	// Draws the topper passes deferred from the opaque stage of the given target, resolves the scene depth again and
@@ -209,9 +290,7 @@ namespace TopperPasses {
 						continue;
 					}
 
-					for (uint32_t i = 0; i < ARRAYSIZE(kInheritedStates); i++) {
-						pRenderState->SetRenderState(kInheritedStates[i], it->uiInherited[i], 0, false);
-					}
+					ApplyRecordedStates(pRenderState, pDevice, *it);
 
 					for (uint32_t i = 0; i < ARRAYSIZE(kLockedStates); i++) {
 						kStates.Update(kLockedStates[i], it->uiLocked[i]);
@@ -221,10 +300,15 @@ namespace TopperPasses {
 						kStates.Update(D3DRS_STENCILREF, it->uiTags);
 					}
 
-					SetZFunc(pRenderState, pDevice, it->uiZFunc);
+					// Through the texture cache, so the game's own binds for the pass are skipped when they match.
+					for (uint32_t i = 0; i < TEXTURE_STAGE_COUNT; i++) {
+						pRenderState->SetTexture(i, it->pTextures[i]);
+					}
 
 					PassLog::BeginPass(it->pRenderPass, it->uiPassType, aeStage);
+					pReplayingPass = &*it;
 					TerrainPasses::DrawPass(it->pRenderPass, it->uiPassType, it->uiArg2, it->uiArg3, it->uiArg4);
+					pReplayingPass = nullptr;
 					PassLog::EndPass();
 
 					uiDrawn++;
@@ -286,10 +370,10 @@ namespace TopperPasses {
 		CdeclCall(END_TECHNIQUE);
 
 		for (uint32_t i = 0; i < ARRAYSIZE(kInheritedStates); i++) {
-			pRenderState->SetRenderState(kInheritedStates[i], uiSavedInherited[i], 0, false);
+			SetDeviceState(pRenderState, pDevice, kInheritedStates[i], uiSavedInherited[i]);
 		}
 
-		SetZFunc(pRenderState, pDevice, uiSavedZFunc);
+		SetDeviceState(pRenderState, pDevice, D3DRS_ZFUNC, uiSavedZFunc);
 
 		if (bBlend) {
 			TopperBlend::Composite(pDevice, apAccumulator->m_pkCamera, apDepthTexture);
@@ -306,6 +390,7 @@ namespace TopperPasses {
 	// Drops all recorded passes. Called once per frame before rendering, and after the replay.
 	void Clear() {
 		kRecordedPasses.clear();
+		kConstantPool.clear();
 	}
 
 }
