@@ -348,15 +348,15 @@ namespace StencilTags {
 			pLastReference = nullptr;
 			uiLastTags = 0;
 
-			if (pGeometry) {
+			// Distance is cheaper to check than tags, and most geometry in open areas is distant.
+			if (pGeometry && !IsInRange(pGeometry)) {
+				uiDistantGeometry++;
+			}
+			else if (pGeometry) {
 				uiLastTags = GetTags(pGeometry, pLastReference);
 			}
 
-			if (uiLastTags && !IsInRange(pGeometry)) {
-				uiLastTags = 0;
-				uiDistantGeometry++;
-			}
-			else if (uiLastTags) {
+			if (uiLastTags) {
 				uiTaggedGeometry++;
 
 				if (uiLastTags & TOPPER_BIT) {
@@ -453,8 +453,8 @@ namespace StencilTags {
 		return std::exchange(uiTaggedStages, 0);
 	}
 
-	// Returns the eligible geometry counted since the last call and resets the counts: tagged, tagged as toppers, and
-	// left untagged for lying beyond `fMaxDistance`. Geometry drawn in several separate runs of passes counts once per run.
+	// Returns the geometry counted since the last call and resets the counts: tagged, tagged as toppers, and any geometry
+	// beyond `fMaxDistance`. Geometry drawn in several separate runs of passes counts once per run.
 	GeometryCounts ConsumeGeometryCounts() {
 		return { std::exchange(uiTaggedGeometry, 0), std::exchange(uiTopperGeometry, 0), std::exchange(uiDistantGeometry, 0) };
 	}
